@@ -267,6 +267,8 @@ final class MPVPlayerViewController: UIViewController {
     private var drawableSizeWorkItem: DispatchWorkItem?
     private var pendingLoadRequest: PendingLoadRequest?
     private var pendingLoadRetryWorkItem: DispatchWorkItem?
+    private var clientJsonResolveTask: Task<Void, Never>?
+    private var clientJsonResolveGeneration: UInt64 = 0
     private var mpv: OpaquePointer?
     private var cachedNowPlayingMetadata: CachedNowPlayingMetadata?
     private lazy var nowPlayingController = PlayerNowPlayingController(owner: self)
@@ -551,10 +553,59 @@ final class MPVPlayerViewController: UIViewController {
         )
 
         if Thread.isMainThread {
-            queueLoad(request)
+            enqueueOrResolveLoad(request)
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.queueLoad(request)
+                self?.enqueueOrResolveLoad(request)
+            }
+        }
+    }
+
+    private func enqueueOrResolveLoad(_ request: PendingLoadRequest) {
+        clientJsonResolveTask?.cancel()
+        clientJsonResolveTask = nil
+        clientJsonResolveGeneration &+= 1
+        let generation = clientJsonResolveGeneration
+
+        guard ClientJsonStreamResolver.shouldResolve(
+            urlString: request.urlString,
+            requestHeaders: request.requestHeaders
+        ) else {
+            queueLoad(request)
+            return
+        }
+
+        pendingLoadRequest = nil
+        pendingLoadRetryWorkItem?.cancel()
+        pendingLoadRetryWorkItem = nil
+        clearPlaybackError()
+        isPlayerLoading = true
+
+        clientJsonResolveTask = Task { [weak self] in
+            let outcome = await ClientJsonStreamResolver.resolve(
+                urlString: request.urlString,
+                requestHeaders: request.requestHeaders
+            )
+            await MainActor.run {
+                guard let self else { return }
+                guard !Task.isCancelled, self.clientJsonResolveGeneration == generation else { return }
+                self.clientJsonResolveTask = nil
+                switch outcome {
+                case .success(let resolvedUrl, let resolvedHeaders):
+                    let resolvedRequest = PendingLoadRequest(
+                        urlString: resolvedUrl,
+                        audioUrl: request.audioUrl,
+                        requestHeaders: resolvedHeaders,
+                        subtitles: request.subtitles,
+                        decryptionKey: request.decryptionKey,
+                        isDash: request.isDash,
+                        queuedAtUptime: ProcessInfo.processInfo.systemUptime
+                    )
+                    self.queueLoad(resolvedRequest)
+                case .failure(let message):
+                    self.isPlayerLoading = false
+                    self.setPlaybackError(message)
+                }
             }
         }
     }
@@ -664,6 +715,9 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func stopPlayback() {
+        clientJsonResolveTask?.cancel()
+        clientJsonResolveTask = nil
+        clientJsonResolveGeneration &+= 1
         guard mpv != nil else { return }
         pendingLoadRetryWorkItem?.cancel()
         pendingLoadRetryWorkItem = nil
@@ -1409,6 +1463,201 @@ final class MPVPlayerViewController: UIViewController {
             }
             currentParent = controller.parent
         }
+    }
+}
+
+// MARK: - Client-Side JSON Stream Resolution
+
+private enum ClientJsonStreamResolver {
+    enum Outcome {
+        case success(url: String, headers: [String: String])
+        case failure(String)
+    }
+
+    private static let requiredUserAgent = "Dart/3.12 (dart:io)"
+    private static let defaultAcceptHeader = "application/json, */*"
+    private static let blockedUrlMarker = "/dmm_vo_cc/"
+    private static let maxAuthRetries = 6
+    private static let retryDelayNanoseconds: UInt64 = 250_000_000
+
+    static func shouldResolve(urlString: String, requestHeaders: [String: String]) -> Bool {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isHttpOrHttpsUrl(trimmed) else { return false }
+        guard trimmed.range(of: "/play/", options: .caseInsensitive) != nil else { return false }
+        let userAgent = requestHeaders.first {
+            $0.key.caseInsensitiveCompare("User-Agent") == .orderedSame
+        }?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return userAgent == requiredUserAgent
+    }
+
+    static func resolve(urlString: String, requestHeaders: [String: String]) async -> Outcome {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let infoUrlString = buildJsonInfoUrl(trimmed)
+        guard let infoUrl = URL(string: infoUrlString) else {
+            return .failure("Failed to resolve stream link.")
+        }
+
+        let infoHeaders = mergeCaseInsensitiveHeaders(
+            base: ["Accept": defaultAcceptHeader],
+            overrides: requestHeaders
+        )
+
+        guard let (infoData, infoHttpResponse) = await performGet(url: infoUrl, headers: infoHeaders) else {
+            return .failure("Failed to resolve stream link.")
+        }
+
+        guard (200..<300).contains(infoHttpResponse.statusCode),
+              isJsonContentType(infoHttpResponse) else {
+            return .failure("Failed to resolve stream link.")
+        }
+
+        guard let infoJson = (try? JSONSerialization.jsonObject(with: infoData)) as? [String: Any],
+              let rawAuthUrl = infoJson["authUrl"] as? String else {
+            return .failure("Failed to resolve stream link.")
+        }
+
+        let authUrlString = rawAuthUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isHttpOrHttpsUrl(authUrlString) else {
+            return .failure("Failed to resolve stream link.")
+        }
+
+        var parsedJsonHeaders: [String: String] = [:]
+        if let rawHeaders = infoJson["headers"] as? [String: Any] {
+            for (key, value) in rawHeaders {
+                if let str = value as? String {
+                    let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanVal = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanKey.isEmpty && !cleanVal.isEmpty {
+                        parsedJsonHeaders[cleanKey] = cleanVal
+                    }
+                }
+            }
+        }
+
+        let authHeaders = mergeCaseInsensitiveHeaders(
+            base: [
+                "User-Agent": requiredUserAgent,
+                "Accept": defaultAcceptHeader,
+            ],
+            overrides: parsedJsonHeaders
+        )
+
+        var sawBlockedPlaceholder = false
+        for attempt in 0...maxAuthRetries {
+            if Task.isCancelled {
+                return .failure("Playback cancelled.")
+            }
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: retryDelayNanoseconds)
+                if Task.isCancelled {
+                    return .failure("Playback cancelled.")
+                }
+            }
+
+            let requestUrlString = attempt == 0
+                ? authUrlString
+                : appendCacheBuster(authUrlString, timestampMs: Int64(Date().timeIntervalSince1970 * 1000), attempt: attempt)
+            guard let requestUrl = URL(string: requestUrlString) else { continue }
+
+            guard let (authData, authHttpResponse) = await performGet(url: requestUrl, headers: authHeaders) else {
+                continue
+            }
+            guard (200..<300).contains(authHttpResponse.statusCode) else {
+                continue
+            }
+            guard let authJson = (try? JSONSerialization.jsonObject(with: authData)) as? [String: Any],
+                  let rawResolvedUrl = authJson["url"] as? String else {
+                continue
+            }
+
+            let resolvedUrl = rawResolvedUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isHttpOrHttpsUrl(resolvedUrl) else { continue }
+
+            if resolvedUrl.range(of: blockedUrlMarker, options: .caseInsensitive) != nil {
+                sawBlockedPlaceholder = true
+                continue
+            }
+
+            let playbackHeaders = ensurePlaybackUserAgent(requestHeaders)
+            return .success(url: resolvedUrl, headers: playbackHeaders)
+        }
+
+        if sawBlockedPlaceholder {
+            return .failure("Stream link is temporarily unavailable or blocked. Please try again.")
+        }
+        return .failure("Failed to resolve stream link. Please try again.")
+    }
+
+    private static func performGet(url: URL, headers: [String: String]) async -> (Data, HTTPURLResponse)? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else { return nil }
+            return (data, httpResponse)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func isHttpOrHttpsUrl(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+
+    private static func isJsonContentType(_ response: HTTPURLResponse) -> Bool {
+        let contentType = response.allHeaderFields.first {
+            ($0.key as? String)?.caseInsensitiveCompare("Content-Type") == .orderedSame
+        }?.value as? String
+        return contentType?.range(of: "application/json", options: .caseInsensitive) != nil
+    }
+
+    private static func buildJsonInfoUrl(_ streamUrl: String) -> String {
+        let parts = streamUrl.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let base = String(parts[0])
+        let fragment = parts.count > 1 ? "#\(parts[1])" : ""
+        if base.range(of: "?format=json", options: .caseInsensitive) != nil ||
+            base.range(of: "&format=json", options: .caseInsensitive) != nil {
+            return streamUrl
+        }
+        let separator = base.contains("?") ? "&" : "?"
+        return "\(base)\(separator)format=json\(fragment)"
+    }
+
+    private static func appendCacheBuster(_ authUrl: String, timestampMs: Int64, attempt: Int) -> String {
+        let separator = authUrl.contains("?") ? "&" : "?"
+        return "\(authUrl)\(separator)_cb=\(timestampMs)_\(attempt)"
+    }
+
+    private static func mergeCaseInsensitiveHeaders(
+        base: [String: String],
+        overrides: [String: String]
+    ) -> [String: String] {
+        var result: [String: String] = [:]
+        for (key, value) in base where !key.isEmpty && !value.isEmpty {
+            result[key] = value
+        }
+        for (key, value) in overrides where !key.isEmpty && !value.isEmpty {
+            if let existing = result.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }),
+               existing != key {
+                result.removeValue(forKey: existing)
+            }
+            result[key] = value
+        }
+        return result
+    }
+
+    private static func ensurePlaybackUserAgent(_ headers: [String: String]) -> [String: String] {
+        if headers.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
+            return headers
+        }
+        var updated = headers
+        updated["User-Agent"] = requiredUserAgent
+        return updated
     }
 }
 
